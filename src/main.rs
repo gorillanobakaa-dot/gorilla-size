@@ -503,7 +503,10 @@ fn run_measure(a: &Args, threads_from: &str) -> u8 {
         }
     }
     if finding && (a.copy_to.is_some() || a.move_to.is_some() || a.recycle) {
-        let sel = sorted_found(all_found, a);
+        let mut sel = sorted_found(all_found, a);
+        // an empty folder is listed when named, but copy/move/recycle act on what is IN a named folder, never on it
+        let named: Vec<String> = paths.iter().map(|p| absolute(p).display().to_string()).collect();
+        sel.retain(|f| !(f.kind == walk::Kind::Dir && named.contains(&f.path)));
         let items: Vec<PathBuf> = outermost(sel.iter().map(|f| PathBuf::from(&f.path)).collect());
         let op = if a.copy_to.is_some() { "copy" } else if a.move_to.is_some() { "move" } else { "recycle" };
         let to = a.copy_to.clone().or_else(|| a.move_to.clone());

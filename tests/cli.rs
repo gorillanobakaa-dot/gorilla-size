@@ -232,3 +232,27 @@ fn mft_agrees_with_the_walk() {
     assert_eq!(walk["roots"][0]["totals"]["bytes"], mft["roots"][0]["totals"]["bytes"]);
     assert_eq!(walk["roots"][0]["totals"]["files"], mft["roots"][0]["totals"]["files"]);
 }
+
+#[test]
+fn find_given_an_exact_path_returns_that_item() {
+    let t = tmp("exact-path");
+    sample(&t.0);
+    fs::create_dir_all(t.0.join("empty")).unwrap();
+    let found = |p: PathBuf, extra: &[&str]| {
+        let mut a = vec!["find"];
+        a.extend_from_slice(extra);
+        a.push(p.to_str().unwrap());
+        json(&a)["roots"][0]["found"].as_array().unwrap().clone()
+    };
+    let f = found(t.0.join("a.bin"), &[]);
+    assert_eq!(f.len(), 1);
+    assert!(f[0]["path"].as_str().unwrap().ends_with("a.bin"));
+    assert_eq!(f[0]["bytes"], 1000);
+    // filters still apply to a named file
+    assert!(found(t.0.join("a.bin"), &["--name", "*.txt"]).is_empty());
+    let d = found(t.0.join("empty"), &[]);
+    assert_eq!(d.len(), 1);
+    assert!(d[0]["path"].as_str().unwrap().ends_with("empty"));
+    // a folder with content lists the content, not itself
+    assert_eq!(found(t.0.join("small"), &[]).len(), 1);
+}
