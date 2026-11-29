@@ -277,6 +277,12 @@ fn run_inner(root: &Path, opts: &Opts, files_seen: &AtomicU64) -> Report {
     let name = root.display().to_string();
     let mtime = md.as_ref().ok().and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    // the path itself, when `find` was given it and it is the whole answer (a file, or a folder with nothing in it)
+    let own = |kind: Kind, bytes: u64| {
+        let leaf = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+        opts.filter.as_ref().filter(|f| f.wants(&leaf, kind, bytes, mtime))
+            .map(|_| Found { path: root.display().to_string(), kind, bytes, mtime, sha256: None })
+    };
     let (node, bag) = match md {
         Err(e) => {
             let mut b = Bag::default();
@@ -284,11 +290,22 @@ fn run_inner(root: &Path, opts: &Opts, files_seen: &AtomicU64) -> Report {
             (Node { name, kind: Kind::Dir, bytes: 0, disk: 0, files: 0, dirs: 0, mtime: None, attrs: 0,
                     children: vec![] }, b)
         }
-        Ok(m) if m.is_dir() => walk(root, String::new(), name, mtime, 0, &rules, &sh),
+        Ok(m) if m.is_dir() => {
+            let (node, mut bag) = walk(root, String::new(), name.clone(), mtime, 0, &rules, &sh);
+            let empty = node.files == 0 && node.dirs == 0 && bag.links.is_empty() && bag.errors.is_empty()
+                && bag.other_fs.is_empty() && bag.excluded == 0 && bag.hidden == 0;
+            if empty {
+                bag.found.extend(own(Kind::Dir, 0));
+            }
+            (node, bag)
+        }
         Ok(m) => {
             let disk = os::disk_size(root, &m, sh.cluster, sh.opts.disk);
+            let mut bag = Bag::default();
+            let kind = if m.file_type().is_symlink() { Kind::Link } else { Kind::File };
+            bag.found.extend(own(kind, if kind == Kind::File { m.len() } else { 0 }));
             (Node { name, kind: Kind::File, bytes: m.len(), disk, files: 1, dirs: 0, mtime, attrs: 0,
-                    children: vec![] }, Bag::default())
+                    children: vec![] }, bag)
         }
     };
     let mut top: Vec<(u64, String)> = sh.top.into_inner().unwrap().into_iter().map(|Reverse(x)| x).collect();
