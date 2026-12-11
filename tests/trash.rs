@@ -102,3 +102,32 @@ fn empties_only_with_the_right_count_and_never_follows_a_link() {
     assert_eq!(fs::read(precious.join("keep.txt")).unwrap(), b"must survive", "a link was followed");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// An item with no record beside it (2026-12-11: a folder from November outlived every emptying, Explorer hid it):
+/// listed, counted in --confirm and emptied with the rest.
+#[test]
+fn an_item_without_a_record_is_listed_and_emptied() {
+    let root = tmp("stray");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let a = add_item(&bin, "DDDDDD", r"D:\old\run2");
+    fs::create_dir_all(&a).unwrap();
+    fs::write(a.join("x.bin"), vec![3u8; 700]).unwrap();
+    let stray = if cfg!(windows) { bin.join("$REEEEEE") } else { bin.join("files").join("EEEEEE") };
+    fs::create_dir_all(stray.join("deep")).unwrap();
+    fs::write(stray.join("deep").join("left.bin"), vec![4u8; 900]).unwrap();
+
+    let (rc, out, _) = run(&["list", "--bin-dir", bin.to_str().unwrap(), "--json"]);
+    assert_eq!(rc, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((v["items"].as_u64(), v["without_record"].as_u64()), (Some(2), Some(1)), "{v}");
+    assert_eq!(v["bytes"].as_u64(), Some(1600), "{v}");
+    let (rc, out, _) = run(&["list", "--bin-dir", bin.to_str().unwrap()]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("no record of where it came from"), "{out}");
+
+    let (rc, out, err) = run(&["empty", "--confirm", "2", "--bin-dir", bin.to_str().unwrap(), "--json"]);
+    assert_eq!(rc, 0, "{out}{err}");
+    assert!(!a.exists() && !stray.exists(), "both items are gone");
+    let _ = fs::remove_dir_all(&root);
+}

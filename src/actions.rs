@@ -676,6 +676,20 @@ mod bin {
         out
     }
 
+    /// $R items with no $I record beside them: Explorer hides them, so nothing ever empties them (2026-12-11: a
+    /// folder from November outlived every emptying). Only gorilla-trash takes them, never restore.
+    pub fn strays_in(dir: &Path) -> Vec<super::BinItem> {
+        let Ok(rd) = fs::read_dir(dir) else { return vec![] };
+        rd.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix("$R")?;
+            if dir.join(format!("$I{rest}")).exists() {
+                return None;
+            }
+            Some(super::stray(e.path(), &name))
+        }).collect()
+    }
+
     pub fn restore(item: &Path, original: &Path) -> Result<(), String> {
         if original.exists() {
             return Err(format!("{} exists again; restore by hand from the Recycle Bin", original.display()));
@@ -851,6 +865,18 @@ mod bin {
         }
         out
     }
+
+    /// files/NAME with no info/NAME.trashinfo record: no file manager shows them, so nothing ever empties them.
+    pub fn strays_in(t: &Path) -> Vec<super::BinItem> {
+        let Ok(rd) = fs::read_dir(t.join("files")) else { return vec![] };
+        rd.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if t.join("info").join(format!("{name}.trashinfo")).exists() {
+                return None;
+            }
+            Some(super::stray(e.path(), &name))
+        }).collect()
+    }
 }
 
 /// One item in the Recycle Bin / trash.
@@ -887,6 +913,19 @@ pub fn bin_dirs() -> Vec<PathBuf> {
 }
 
 /// The items of one bin folder given by path (used by gorilla-trash, and by its tests on a made-up bin).
+/// An item in the bin folder that has no record of where it came from (see `bin_strays_in`).
+fn stray(item: PathBuf, name: &str) -> BinItem {
+    let deleted = fs::symlink_metadata(&item).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    BinItem { bytes: tally(&item).1, original: format!("(no record of where it came from) {name}"), item, deleted }
+}
+
+/// Items in one bin folder that have no record: left behind by a crash or another tool. They take space, no file
+/// manager shows them and they can never be restored, so gorilla-trash empties them with the rest.
+pub fn bin_strays_in(dir: &Path) -> Vec<BinItem> {
+    bin::strays_in(dir)
+}
+
 pub fn bin_list_in(dir: &Path) -> Vec<BinItem> {
     bin::list_dir(dir)
 }
