@@ -15,6 +15,13 @@
 //! Born 2026-10-16: Explorer emptied 1,038,326 items at about 2,700 per second (over 20 minutes), one by one.
 //! Here every item, and every folder inside it, is deleted in parallel; read-only files are made writable first;
 //! a junction or symlink inside an item is removed as a link, never followed into its target.
+//!
+//! 2026-12-11, the owner: "it took about 10 seconds ... the tool does not provide a summary of the time". The delete
+//! itself took 0.2 s for 1.3 GB; what looked slow was around it: Explorer was never told (its bin icon and window
+//! caught up seconds later), the window opened by the right-click menu closed before the summary could be read,
+//! and every item was printed before the question. Now Explorer is told at once, a window of its own waits for
+//! Enter, the list before the question is the biggest 25, and items with no record (hidden by Explorer, never
+//! emptied by anything) are emptied too.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,6 +42,8 @@ gorilla-trash - empty the Recycle Bin (Windows) or the trash (Linux) on every co
   gorilla-trash list                    what is in it and its size
   --json                                machine-readable
   --bin-dir DIR                         one bin folder instead of this account's (for tests on a made-up bin)
+
+Items in the bin folder with no record of where they came from (Explorer hides them) are listed and emptied too.
 
 Exit 0 done, 2 bad usage, 3 something could not be deleted, 4 refused (the count did not match).
 ";
@@ -130,7 +139,77 @@ fn wipe(i: &BinItem, t: &Tally) {
     }
 }
 
+/// The list shown before the question: everything when it is short, else the biggest SHOWN and a count of the rest
+/// (`gorilla-trash list` shows all). A long list only made a person wait and scroll.
+const SHOWN: usize = 25;
+
+fn show(real: &[&BinItem]) {
+    let mut v: Vec<&&BinItem> = real.iter().collect();
+    if v.len() > SHOWN {
+        v.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    }
+    for i in v.iter().take(SHOWN) {
+        println!("{:>10}  {}  {}", units::human(i.bytes), output::date(i.deleted), i.original);
+    }
+    if v.len() > SHOWN {
+        let rest: u64 = v[SHOWN..].iter().map(|i| i.bytes).sum();
+        println!("    ... and {} more item(s), {} (gorilla-trash list shows every one)", v.len() - SHOWN,
+                 units::human(rest));
+    }
+}
+
+/// Tell Explorer the bin changed, so its icon and an open bin window show it empty now, not seconds later.
+#[cfg(windows)]
+fn tell_explorer(dirs: &[PathBuf]) {
+    use std::os::windows::ffi::OsStrExt;
+    // raw-dylib: shell32.dll exports SHUpdateRecycleBinIcon, the SDK's shell32.lib does not list it (LNK2019)
+    #[link(name = "shell32", kind = "raw-dylib")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, item1: *const u16, item2: *const u16);
+        fn SHUpdateRecycleBinIcon() -> i32;
+    }
+    const SHCNE_UPDATEDIR: i32 = 0x1000;
+    const SHCNF_PATHW: u32 = 0x0005;
+    const SHCNF_FLUSH: u32 = 0x1000;
+    for d in dirs {
+        let w: Vec<u16> = d.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe { SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, w.as_ptr(), std::ptr::null()) };
+    }
+    unsafe { SHUpdateRecycleBinIcon() };
+}
+
+#[cfg(not(windows))]
+fn tell_explorer(_dirs: &[PathBuf]) {}
+
+/// True when this program is alone in its console: Windows opened the window for it (the right-click menu, a
+/// double click), so the window closes the moment it ends. Started from a terminal, the shell shares the console.
+#[cfg(windows)]
+fn own_window() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut ids = [0u32; 4];
+    unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) == 1 }
+}
+
+#[cfg(not(windows))]
+fn own_window() -> bool {
+    false
+}
+
 fn main() -> ExitCode {
+    let code = run();
+    if own_window() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        use std::io::{BufRead, Write};
+        print!("Press Enter to close this window. ");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().lock().read_line(&mut String::new());
+    }
+    code
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
@@ -148,6 +227,9 @@ fn main() -> ExitCode {
         None => actions::bin_dirs(),
     };
     let mut items: Vec<BinItem> = dirs.iter().flat_map(|d| actions::bin_list_in(d)).collect();
+    let strays = dirs.iter().flat_map(|d| actions::bin_strays_in(d)).collect::<Vec<_>>();
+    let without_record = strays.len();
+    items.extend(strays);
     items.sort_by(|a, b| b.deleted.cmp(&a.deleted).then_with(|| a.original.cmp(&b.original)));
     let real: Vec<&BinItem> = items.iter().filter(|i| !i.orphan()).collect();
     let bytes: u64 = real.iter().map(|i| i.bytes).sum();
@@ -155,7 +237,8 @@ fn main() -> ExitCode {
         "list" => {
             if json {
                 println!("{}", serde_json::json!({"items": real.len(), "bytes": bytes,
-                    "orphan_records": items.len() - real.len(), "confirm_with": real.len()}));
+                    "orphan_records": items.len() - real.len(), "without_record": without_record,
+                    "confirm_with": real.len()}));
             } else {
                 for i in &real {
                     println!("{:>10}  {}  {}", units::human(i.bytes), output::date(i.deleted), i.original);
@@ -181,9 +264,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 None if std::io::stdin().is_terminal() => {
-                    for i in &real {
-                        println!("{:>10}  {}  {}", units::human(i.bytes), output::date(i.deleted), i.original);
-                    }
+                    show(&real);
                     print!("Delete these {} item(s), {}, FOR GOOD? [y/N] ", real.len(), units::human(bytes));
                     let _ = std::io::stdout().flush();
                     let mut answer = String::new();
@@ -204,6 +285,7 @@ fn main() -> ExitCode {
             let t0 = Instant::now();
             items.par_iter().for_each(|i| wipe(i, &t));
             let secs = t0.elapsed().as_secs_f64();
+            tell_explorer(&dirs);
             let (f, d, b) = (t.files.into_inner(), t.dirs.into_inner(), t.bytes.into_inner());
             let errors = t.errors.into_inner().unwrap();
             let left: Vec<&BinItem> = items.iter().filter(|i| !i.orphan()).collect();
