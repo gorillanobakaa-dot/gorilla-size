@@ -113,6 +113,20 @@ fn an_item_without_a_record_is_listed_and_emptied() {
     let a = add_item(&bin, "DDDDDD", r"D:\old\run2");
     fs::create_dir_all(&a).unwrap();
     fs::write(a.join("x.bin"), vec![3u8; 700]).unwrap();
+    if cfg!(windows) {
+        // a $I record carries the item's size (bytes 8..16) and the program reads it from there, as the real bin does
+        let record = bin.join("$IDDDDDD");
+        let mut v = fs::read(&record).unwrap();
+        v[8..16].copy_from_slice(&700u64.to_le_bytes());
+        fs::write(&record, v).unwrap();
+    }
+    // Windows takes a recorded item's size from its $I record (bytes 8..16), Linux measures the item
+    if cfg!(windows) {
+        let record = bin.join("$IDDDDDD");
+        let mut v = fs::read(&record).unwrap();
+        v[8..16].copy_from_slice(&700u64.to_le_bytes());
+        fs::write(&record, v).unwrap();
+    }
     let stray = if cfg!(windows) { bin.join("$REEEEEE") } else { bin.join("files").join("EEEEEE") };
     fs::create_dir_all(stray.join("deep")).unwrap();
     fs::write(stray.join("deep").join("left.bin"), vec![4u8; 900]).unwrap();
