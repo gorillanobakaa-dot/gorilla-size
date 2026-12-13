@@ -77,22 +77,111 @@ fn done(op: &'static str, from: &Path, to: &Path, ok: bool, why: impl Into<Strin
 
 /// (files, bytes) under a path, links not followed
 pub fn tally(p: &Path) -> (u64, u64) {
-    let md = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(_) => return (0, 0),
-    };
-    if !md.is_dir() || md.file_type().is_symlink() {
-        return (1, md.len());
+    let t = measure(p);
+    (t.files, t.bytes)
+}
+
+/// What one walk of a path tells every caller in this run: files, bytes, and the longest path under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tally {
+    pub files: u64,
+    pub bytes: u64,
+    pub longest: usize,
+}
+
+type Memo = std::sync::Mutex<std::collections::HashMap<PathBuf, Tally>>;
+
+fn memo() -> &'static Memo {
+    static M: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// One walk per path per run. 2026-12-13: recycling 1.44 million files walked the tree four times, one file at a
+/// time (the whole-folder note, the size threshold, the long-path check, the $I record), and the Recycle Bin once
+/// more per item: minutes before a single rename. Now every directory is listed once with fastdir (the size comes
+/// with the listing), sub-directories in parallel; links and reparse folders are counted, never entered.
+pub fn measure(p: &Path) -> Tally {
+    if let Some(t) = memo().lock().unwrap().get(p) {
+        return *t;
     }
-    let (mut n, mut b) = (0, 0);
-    if let Ok(rd) = fs::read_dir(p) {
-        for e in rd.flatten() {
-            let (a, c) = tally(&e.path());
-            n += a;
-            b += c;
+    let t = match fs::symlink_metadata(p) {
+        Err(_) => Tally::default(),
+        Ok(md) if !md.is_dir() || md.file_type().is_symlink() || crate::os::is_reparse_dir(&md) => {
+            Tally { files: 1, bytes: md.len(), longest: p.as_os_str().len() }
+        }
+        Ok(_) => walk_dir(p),
+    };
+    memo().lock().unwrap().insert(p.to_path_buf(), t);
+    t
+}
+
+/// Forget the walks of a path and everything under it once it has moved: the next question walks again.
+pub fn forget(p: &Path) {
+    memo().lock().unwrap().retain(|k, _| !k.starts_with(p));
+}
+
+/// Add what was just put into a folder to its remembered walk (the Recycle Bin after each item), if it was walked.
+fn grow(dir: &Path, by: Tally) {
+    if let Some(t) = memo().lock().unwrap().get_mut(dir) {
+        t.files += by.files;
+        t.bytes += by.bytes;
+    }
+}
+
+fn walk_dir(dir: &Path) -> Tally {
+    use rayon::prelude::*;
+    let mut t = Tally { files: 0, bytes: 0, longest: dir.as_os_str().len() };
+    let entries = match crate::fastdir::list(dir) {
+        Ok(e) => e,
+        Err(_) => return t,
+    };
+    let mut subs = Vec::new();
+    for e in entries {
+        let path = dir.join(&e.name);
+        match e.kind {
+            crate::fastdir::EKind::Dir => subs.push(path),
+            _ => {
+                t.files += 1;
+                t.bytes += e.len;
+                t.longest = t.longest.max(path.as_os_str().len());
+            }
         }
     }
-    (n, b)
+    for s in subs.par_iter().map(|d| walk_dir(d)).collect::<Vec<_>>() {
+        t.files += s.files;
+        t.bytes += s.bytes;
+        t.longest = t.longest.max(s.longest);
+    }
+    t
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    #[test]
+    fn one_walk_counts_files_bytes_and_the_longest_path_and_forgets_after_a_move() {
+        let root = std::env::temp_dir().join(format!("gs-measure-{}", std::process::id()));
+        let deep = root.join("a").join("bb").join("ccc");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::write(root.join("one.txt"), b"12345").unwrap();
+        fs::write(deep.join("two.bin"), vec![0u8; 1000]).unwrap();
+        let t = measure(&root);
+        assert_eq!((t.files, t.bytes), (2, 1005));
+        assert_eq!(t.longest, deep.join("two.bin").as_os_str().len());
+        assert_eq!(tally(&root), (2, 1005));
+        // remembered: a file added now is not seen until the walk is forgotten
+        fs::write(root.join("three.txt"), b"x").unwrap();
+        assert_eq!(measure(&root).files, 2);
+        forget(&root);
+        assert_eq!(measure(&root), Tally { files: 3, bytes: 1006, longest: t.longest });
+        grow(&root, Tally { files: 2, bytes: 10, longest: 0 });
+        assert_eq!((measure(&root).files, measure(&root).bytes), (5, 1016));
+        forget(&root);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(measure(&root), Tally::default());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------- copy
@@ -189,6 +278,8 @@ pub fn mv(src: &Path, to: &Path, j: &mut Journal) -> Done {
         if let Err(e) = fs::rename(src, &dst) {
             return done("move", src, &dst, false, format!("{e}"));
         }
+        forget(src); // it is gone: a later question about this path walks again
+        forget(&dst); // the check below must walk the target itself, not remember an older walk
         let (n2, b2) = tally(&dst);
         if src.exists() || n2 != n || b2 != bytes {
             return done("move", src, &dst, false, format!("VERIFY FAILED: after the rename the target holds {n2} \
@@ -482,17 +573,7 @@ mod bin {
     }
 
     fn longest_path(p: &Path) -> usize {
-        let mut m = p.as_os_str().len();
-        if let Ok(md) = fs::symlink_metadata(p) {
-            if md.is_dir() && !crate::os::is_reparse_dir(&md) {
-                if let Ok(rd) = fs::read_dir(p) {
-                    for e in rd.flatten() {
-                        m = m.max(longest_path(&e.path()));
-                    }
-                }
-            }
-        }
-        m
+        super::measure(p).longest // the same single walk as the size (2026-12-13)
     }
 
     /// Everything that makes Windows destroy instead of recycle, checked before anything is touched.
@@ -604,7 +685,7 @@ mod bin {
             return Err(format!("this account has no Recycle Bin folder on that drive ({}); nothing touched",
                                dir.display()));
         }
-        let (_, bytes) = super::tally(p);
+        let (files, bytes) = super::tally(p);
         let ext = match (p.is_dir(), p.extension()) {
             (false, Some(e)) => format!(".{}", e.to_string_lossy()),
             _ => String::new(),
@@ -628,7 +709,12 @@ mod bin {
             }
             drop(f);
             return match fs::rename(p, &r) {
-                Ok(()) if r.exists() && !p.exists() && original_of(&i).as_deref() == Some(&*p.to_string_lossy()) => Ok(r),
+                Ok(()) if r.exists() && !p.exists() && original_of(&i).as_deref() == Some(&*p.to_string_lossy()) => {
+                    // the bin is walked once per run; each item sent adds its size to that walk (2026-12-13)
+                    super::forget(p);
+                    super::grow(&dir, super::Tally { files, bytes, longest: 0 });
+                    Ok(r)
+                }
                 Ok(()) => Err(format!("moved to {} but the check after it failed: look there", r.display())),
                 Err(e) => {
                     let _ = fs::remove_file(&i);
