@@ -102,3 +102,27 @@ fn empties_only_with_the_right_count_and_never_follows_a_link() {
     assert_eq!(fs::read(precious.join("keep.txt")).unwrap(), b"must survive", "a link was followed");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 2026-12-14: emptying the bin left ...\Bundles\Alone2\nul (os error 5/145). A reserved name and a path over 259
+/// characters inside an item must go too (the `\\?\` form).
+#[cfg(windows)]
+#[test]
+fn deletes_reserved_names_and_long_paths() {
+    let root = tmp("reserved");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let item = add_item(&bin, "RSV001", r"C:\src\7zip");
+    let ext = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+    let mut deep = item.join("Alone2");
+    while deep.as_os_str().len() < 300 {
+        deep = deep.join("a-rather-long-folder-name");
+    }
+    fs::create_dir_all(ext(&deep)).unwrap();
+    fs::write(ext(&item.join("Alone2").join("nul")), b"x").unwrap();
+    fs::write(ext(&item.join("con")), b"x").unwrap();
+    fs::write(ext(&deep.join("leaf.txt")), b"x").unwrap();
+    let (rc, out, err) = run(&["empty", "--confirm", "1", "--bin-dir", bin.to_str().unwrap()]);
+    assert_eq!(rc, 0, "{out}{err}");
+    assert!(fs::symlink_metadata(ext(&item)).is_err(), "the item with nul, con and a long path is gone");
+    let _ = fs::remove_dir_all(ext(&root));
+}
