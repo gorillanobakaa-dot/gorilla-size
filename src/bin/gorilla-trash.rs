@@ -112,20 +112,36 @@ fn wipe_dir(d: &Path, t: &Tally) {
     }
 }
 
+/// The `\\?\` form of an absolute Windows path, so a reserved name (nul, con, aux, com1...) and a path over 259
+/// characters can be deleted too (2026-12-14: emptying the bin left ...\Bundles\Alone2\nul, os error 5/145).
+/// Every path below it, made with join, keeps the prefix. Unchanged on other systems or when not absolute.
+fn extended(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if !cfg!(windows) || s.starts_with(r"\\?\") || !p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let s = s.replace('/', "\\");
+    match s.strip_prefix(r"\\") {
+        Some(unc) => PathBuf::from(format!(r"\\?\UNC\{unc}")),
+        None => PathBuf::from(format!(r"\\?\{s}")),
+    }
+}
+
 fn wipe(i: &BinItem, t: &Tally) {
-    match std::fs::symlink_metadata(&i.item) {
-        Ok(md) if md.is_dir() && !gorilla_size::os::is_reparse_dir(&md) => wipe_dir(&i.item, t),
+    let item = extended(&i.item);
+    match std::fs::symlink_metadata(&item) {
+        Ok(md) if md.is_dir() && !gorilla_size::os::is_reparse_dir(&md) => wipe_dir(&item, t),
         Ok(md) if md.file_type().is_symlink() || gorilla_size::os::is_reparse_dir(&md) => {
             #[cfg(windows)]
             let attrs = { use std::os::windows::fs::MetadataExt; md.file_attributes() };
             #[cfg(not(windows))]
             let attrs = 0;
-            remove_link(&i.item, attrs, t)
+            remove_link(&item, attrs, t)
         }
-        Ok(_) => remove_file(&i.item, t),
+        Ok(_) => remove_file(&item, t),
         Err(_) => {} // an orphan record: only the record goes
     }
-    if std::fs::symlink_metadata(&i.item).is_err() {
+    if std::fs::symlink_metadata(&item).is_err() {
         let _ = std::fs::remove_file(i.record());
     }
 }
